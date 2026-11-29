@@ -6,6 +6,8 @@ from http.cookiejar import CookieJar, DefaultCookiePolicy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import os
+from pathlib import Path
 import threading
 import time
 from urllib.parse import urlsplit
@@ -32,6 +34,8 @@ UNAVAILABLE_MESSAGE = 'this server was started without owner-mode profiles: owne
 OWNER_400_CASES = {
     UNAVAILABLE_MESSAGE: "no_profiles",
     "owner_mode_scale must be a number in (0, 2]": "bad_scale",
+    "owner_mode_scale must be a number in (0, 1]": "bad_scale",
+    "owner_mode_scale must hold one number in (0, 1] per profile": "bad_scale",
     "owner_mode names no profile this server loaded": "unknown_profile",
     'owner_mode must be "off" or an owner-mode profile name': "bad_owner_mode_type",
 }
@@ -87,6 +91,8 @@ class ProviderProxy:
         self.bridge = bridge
         self.approvals = approvals if approvals is not None else getattr(bridge, "store", None)
         self.disabled = set()
+        self._file_cache = {}
+        self._file_cache_guard = threading.Lock()
         for name, route in self.routes.items():
             if not name or not name.replace("-", "").isalnum():
                 raise ValueError("invalid route")
@@ -128,7 +134,7 @@ class ProviderProxy:
                     if self.headers.get("Authorization"):
                         headers["Authorization"] = self.headers["Authorization"]
                     if proxy.routes[path[1]].get('api_key_file'):
-                        headers['Authorization'] = 'Bearer ' + read_api_key(proxy.routes[path[1]]['api_key_file'])
+                        headers['Authorization'] = 'Bearer ' + proxy._read_api_key(path[1])
                     upstream = proxy.routes[path[1]]["upstream"].rstrip("/") + '/' + '/'.join(path[3:])
                     with proxy.client.stream('GET', upstream, headers=headers, timeout=httpx.Timeout(10, connect=5)) as response:
                         chunks, size = [], 0
@@ -181,7 +187,7 @@ class ProviderProxy:
                     if authorization:
                         headers["Authorization"] = authorization
                     if proxy.routes[route_name].get('api_key_file'):
-                        headers['Authorization'] = 'Bearer ' + read_api_key(proxy.routes[route_name]['api_key_file'])
+                        headers['Authorization'] = 'Bearer ' + proxy._read_api_key(route_name)
                     # Raw bytes are relayed without Content-Encoding, so ask the engine not to compress.
                     headers["Accept-Encoding"] = "identity"
                     upstream = proxy.routes[route_name]["upstream"].rstrip("/") + "/chat/completions"
@@ -272,12 +278,24 @@ class ProviderProxy:
                                 info["decision"] = "required_profile_unconfirmed"
                                 status = 502
                                 raise ValueError("Required profile was not confirmed")
+                            if actual not in ("off", "none") and not confirmed:
+                                info["decision"] = "unexpected_profile_confirmed"
+                                status = 502
+                                raise ValueError("Engine reported an unexpected effective profile")
                             if missing:
                                 logger.warning("OWNER_MODE_UNCONFIRMED route=%s sent=%s effective=%s: the engine did "
                                                "not confirm every optional profile", route_name, effective,
                                                "off" if actual == "none" else label(confirmed))
                         from .client import response_metadata
                         identity = response_metadata(response, actual)
+                        if 200 <= status < 300 and sent:
+                            drifted, _ = digest_check(sent, actual, identity.get("profile_digest"))
+                            if drifted:
+                                drifted_rules = tuple(rule for rule in sent if rule.name in drifted)
+                                if always_on or any(rule.fail == "required" for rule in drifted_rules):
+                                    info["decision"] = "always_on_digest_drift" if always_on else "required_digest_drift"
+                                    status = 502
+                                    raise ValueError("Profile digest drifted")
                         self.send_response(response.status_code)
                         self.send_header("Content-Type", response.headers.get("Content-Type", "application/json"))
                         # This is the engine's decision, never an optimistic client decision.
@@ -426,6 +444,47 @@ class ProviderProxy:
         except Exception:
             return None
 
+    def _cached_file(self, category, path, loader):
+        if path is None:
+            return loader()
+        cache_key = (category, str(path))
+        with self._file_cache_guard:
+            try:
+                target = Path(path)
+                info = os.lstat(target)
+                parent = os.lstat(target.parent)
+                stamp = (
+                    parent.st_mode, parent.st_uid, parent.st_dev, parent.st_ino,
+                    info.st_mode, info.st_uid, info.st_nlink,
+                    info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                )
+            except OSError:
+                self._file_cache.pop(cache_key, None)
+                return loader()
+            cached = self._file_cache.get(cache_key)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+            try:
+                value = loader()
+            except Exception:
+                self._file_cache.pop(cache_key, None)
+                raise
+            self._file_cache[cache_key] = (stamp, value)
+            return value
+
+    def _read_signing_key(self):
+        return self._cached_file('signing_key', self.key_file, lambda: read_key(self.key_file))
+
+    def _read_api_key(self, route):
+        path = self.routes[route]['api_key_file']
+        return self._cached_file('api_key', path, lambda: read_api_key(path))
+
+    def _read_approvals(self):
+        if self.approvals is None:
+            return None
+        return self._cached_file('approvals', getattr(self.approvals, 'path', None),
+                                 lambda: self.approvals.read(require_existing=True))
+
     def signed(self, route, body, rules, headers):
         """Final wire bytes for an already selected subset of the route's profiles; stock when it is empty."""
         headers = {k: v for k, v in headers.items() if k != "X-Owner-Mode-Auth"}
@@ -434,7 +493,7 @@ class ProviderProxy:
         final = self.stock(body, route)
         final.update(wire(rules))
         raw = canonical(final)
-        headers["X-Owner-Mode-Auth"] = sign(read_key(self.key_file), raw)
+        headers["X-Owner-Mode-Auth"] = sign(self._read_signing_key(), raw)
         return raw, headers, label(rules)
 
     def prepare(self, route, body, ticket="", *, info=None):
@@ -442,7 +501,7 @@ class ProviderProxy:
         headers = {"Content-Type": "application/json"}
         # Read the local operator policy on every request, including requests
         # without harness middleware. No identity proof is manufactured here.
-        state = self.approvals.read(require_existing=True) if self.approvals is not None else None
+        state = self._read_approvals()
         enabled = state is None or state["enabled"]
         always_on = state is not None and state["mode"] == "always_on"
         if info is not None:
@@ -470,7 +529,7 @@ class ProviderProxy:
         required = always_on or any(rule.fail == "required" for rule in rules)
         try:
             if rules:
-                key = read_key(self.key_file)
+                key = self._read_signing_key()
         except Exception:
             if always_on:
                 raise ValueError("Always On requires a usable profile and signing key") from None

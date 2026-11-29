@@ -132,7 +132,7 @@ def model_mount_plan(model):
     if snapshot:
         if model.parent.is_symlink() or (repository / 'blobs').is_symlink():
             raise ValueError('Hugging Face snapshot directories must not be symlinks')
-        allowed = {'blobs', 'snapshots', 'refs', '.no_exist'}
+        allowed = {'blobs', 'snapshots', 'refs', 'trees', '.no_exist'}
         if any(path.name not in allowed or not path.is_dir() or path.is_symlink()
                for path in repository.iterdir()):
             raise ValueError('Unexpected Hugging Face repository layout; use a materialized model directory')

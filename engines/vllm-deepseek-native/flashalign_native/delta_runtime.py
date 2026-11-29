@@ -61,12 +61,17 @@ class DeltaRuntime:
         self.tp_rank, self.tp_size = tp_rank, tp_size
         self.device, self.capacity = runner.device, runner.max_num_tokens
         count = len(self.names)
+        total_requests = count * runner.max_num_reqs
         self.owner_rows = torch.zeros((count, self.capacity), dtype=torch.int32, device=self.device)
         self.strength_rows = torch.zeros((count, self.capacity), dtype=torch.float32, device=self.device)
-        self.owner_requests = torch.zeros((count, runner.max_num_reqs), dtype=torch.int32, device=self.device)
-        self.strength_requests = torch.zeros((count, runner.max_num_reqs), dtype=torch.float32, device=self.device)
+        self._request_buffer = torch.zeros(2 * total_requests, dtype=torch.int32, device=self.device)
+        self.owner_requests = self._request_buffer[:total_requests].view(count, runner.max_num_reqs)
+        self.strength_requests = self._request_buffer[total_requests:].view(torch.float32).view(
+            count, runner.max_num_reqs)
         # Which request row each model row came from. Staged per targeted layer.
-        self.row_map = torch.arange(self.capacity, dtype=torch.int32, device=self.device)
+        self.identity_row_map = torch.arange(self.capacity, dtype=torch.int32, device=self.device)
+        self.staged_row_map = torch.arange(self.capacity, dtype=torch.int32, device=self.device)
+        self.row_map = self.identity_row_map
         self.staged_rows = 0
         self.sites = sorted({key for profile in profiles.values() for key in profile.sites})
         self.operators = {}
@@ -87,26 +92,44 @@ class DeltaRuntime:
 
     def prepare(self, batch, selections):
         import numpy as np
+        import torch
         from vllm.utils.torch_utils import async_tensor_h2d
         from .kernels import prepare_rows
         if batch.num_reqs > self.owner_requests.shape[1] or batch.num_tokens_after_padding > self.capacity:
             raise ValueError('Batch exceeds low-rank row-state capacity')
+        count, num_reqs = len(self.names), batch.num_reqs
+        if not num_reqs:
+            for index in range(count):
+                prepare_rows(batch.query_start_loc, self.owner_requests[index], self.strength_requests[index],
+                             self.owner_rows[index], self.strength_rows[index], 0)
+            return
+        span = count * num_reqs
+        flat = self._request_buffer[:2 * span]
+        host = np.empty(2 * span, dtype=np.int32)
+        host_owners = host[:span].reshape(count, num_reqs)
+        host_strengths = host[span:].view(np.float32).reshape(count, num_reqs)
         for index, name in enumerate(self.names):
             owners, strengths = request_rows(batch.req_ids, selections, name)
-            async_tensor_h2d(np.asarray(owners, dtype=np.int32),
-                             out=self.owner_requests[index, :batch.num_reqs])
-            async_tensor_h2d(np.asarray(strengths, dtype=np.float32),
-                             out=self.strength_requests[index, :batch.num_reqs])
+            host_owners[index] = owners
+            host_strengths[index] = strengths
+        async_tensor_h2d(host, out=flat)
+        owner_view = flat[:span].view(count, num_reqs)
+        strength_view = flat[span:].view(torch.float32).view(count, num_reqs)
+        for index in range(count):
             # Adaptive verification may rewrite query_start_loc on the GPU; use the final boundaries.
-            prepare_rows(batch.query_start_loc, self.owner_requests[index], self.strength_requests[index],
-                         self.owner_rows[index], self.strength_rows[index], batch.num_reqs)
+            prepare_rows(batch.query_start_loc, owner_view[index], strength_view[index],
+                         self.owner_rows[index], self.strength_rows[index], num_reqs)
 
     def attention(self, layer, output, source, row_indices):
         """Inside the attention operation of a targeted layer, on its local result before the reduction."""
         x = output_view(output)
         # Record which request row each row of this layer came from. The MoE
         # writer of the same layer runs later in its own operation and reads it.
-        self.kernels.stage_rows(self.row_map, x, row_indices)
+        if row_indices is None:
+            self.row_map = self.identity_row_map
+        else:
+            self.row_map = self.staged_row_map
+            self.kernels.stage_rows(self.row_map, x, row_indices)
         self.staged_rows = x.shape[0]
         self._add(layer, 'attn_out', x, source)
 

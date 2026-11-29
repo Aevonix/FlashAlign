@@ -98,13 +98,23 @@ def selected(rules, sent):
 
 
 def applied(rules, effective):
-    """The rules an engine's effective-profile header confirms."""
-    if not isinstance(effective, str) or effective in ("off", "none", ""):
+    """The rules an engine's effective-profile header confirms as an exact ordered subsequence."""
+    if not isinstance(effective, str) or effective in ("off", "none", "") or not rules:
         return ()
     if effective == label(rules):
         return tuple(rules)
     names = effective.split(",")
-    return tuple(rule for rule in rules if rule.name in names)
+    if not names or any(not name or name in ("off", "none") for name in names):
+        return ()
+    matched, cursor = [], 0
+    for name in names:
+        while cursor < len(rules) and rules[cursor].name != name:
+            cursor += 1
+        if cursor >= len(rules):
+            return ()
+        matched.append(rules[cursor])
+        cursor += 1
+    return tuple(matched)
 
 
 def digest_check(rules, effective, reported):

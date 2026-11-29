@@ -168,7 +168,7 @@ def available_memory(proc=Path('/proc'), cgroup=Path('/sys/fs/cgroup')):
                 raise ValueError('Invalid unified cgroup v2 memory accounting')
             reclaimable = min(int(counts.get('inactive_file', 0)), max(0, int(counts.get('file', 0))
                 - int(counts.get('shmem', 0)) - int(counts.get('unevictable', 0))
-                - int(counts.get('file_dirty', 0)) - int(counts.get('file_writeback', 0))))
+                - int(counts.get('file_dirty', 0)) - int(counts.get('file_writeback', 0))), usage)
             available = min(available, max(0, limit - usage) + reclaimable)
         if current == root:
             break

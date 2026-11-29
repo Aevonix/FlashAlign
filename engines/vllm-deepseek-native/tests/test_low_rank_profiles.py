@@ -113,8 +113,8 @@ def test_the_cache_namespace_covers_the_whole_set():
     variants = [
         Applied(), Applied(main, (), ('main',)),
         Applied(None, (focus,), ('focus',)), Applied(None, (careful,), ('careful',)),
-        Applied(None, (focus, careful), ('focus', 'careful')), Applied(None, (careful, focus), ('careful', 'focus')),
-        Applied(main, (focus,), ('main', 'focus')), Applied(main, (focus,), ('focus', 'main')),
+        Applied(None, (focus, careful), ('focus', 'careful')),
+        Applied(main, (focus,), ('main', 'focus')),
         Applied(main, (focus, careful), ('main', 'focus', 'careful')),
         Applied(None, (Selection('focus', '2' * 64, 0.5),), ('focus',)),
         Applied(None, (Selection('focus', '9' * 64, 1.0),), ('focus',)),
@@ -122,6 +122,9 @@ def test_the_cache_namespace_covers_the_whole_set():
     ]
     keys = [key(applied) for applied in variants]
     assert len(set(keys)) == len(keys)
+    # Reordered low-rank selections share one canonical cache key.
+    assert key(Applied(None, (careful, focus), ('careful', 'focus'))) == key(variants[4])
+    assert key(Applied(main, (focus,), ('focus', 'main'))) == key(variants[5])
     assert key(variants[4], 'salt') != key(variants[4])
     # Requests without a low-rank profile keep the key they had before.
     assert key(Applied()) == cache_key(None, PRIMARY, 'model', None)
@@ -687,3 +690,51 @@ def test_attaching_refuses_a_reduced_writer_output_a_foreign_model_and_a_taken_n
     runner.model.language_model.model = SimpleNamespace(layers=base.layers)
     with pytest.raises(ValueError, match='pinned native'):
         attach_deltas(runner, profiles)
+
+
+def test_delta_runtime_prepare_single_h2d_and_skip_identity_stage_rows(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType
+    first = write_profile(tmp_path / 'a', name='careful', sites=((23, 'attn_out', 2),), seed=1)
+    second = write_profile(tmp_path / 'b', name='focus', sites=((23, 'attn_out', 2),), seed=2)
+    profiles = delta_profile.load_delta_profiles([str(first), str(second)])
+    torch, ranks = runtimes(monkeypatch, profiles)
+    runtime = ranks[0]
+    runtime.bind(23, 'attn_out', 2048)
+
+    h2d_calls, prepare_calls = [], []
+    def async_tensor_h2d(arr, out):
+        h2d_calls.append(arr.copy())
+        out.copy_(torch.from_numpy(arr))
+        return out
+    def prepare_rows(starts, owners, strengths, row_owners, row_strengths, nreq):
+        prepare_calls.append((owners.tolist(), strengths.tolist(), nreq))
+    torch_utils = ModuleType('vllm.utils.torch_utils')
+    torch_utils.async_tensor_h2d = async_tensor_h2d
+    vllm_utils = ModuleType('vllm.utils')
+    vllm_utils.torch_utils = torch_utils
+    vllm_pkg = ModuleType('vllm')
+    vllm_pkg.utils = vllm_utils
+    monkeypatch.setitem(sys.modules, 'vllm', vllm_pkg)
+    monkeypatch.setitem(sys.modules, 'vllm.utils', vllm_utils)
+    monkeypatch.setitem(sys.modules, 'vllm.utils.torch_utils', torch_utils)
+    monkeypatch.setitem(sys.modules, 'flashalign_native.kernels', SimpleNamespace(prepare_rows=prepare_rows))
+
+    batch = SimpleNamespace(num_reqs=2, num_tokens_after_padding=2, req_ids=['r0', 'r1'],
+                            query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32))
+    runtime.prepare(batch, {'r0': {'careful': 0.5}, 'r1': {'focus': 0.25}})
+    assert len(h2d_calls) == 1
+    assert prepare_calls == [([1, 0], [0.5, 0.0], 2), ([0, 1], [0.0, 0.25], 2)]
+
+    stage_calls = []
+    orig_stage = runtime.kernels.stage_rows
+    def tracked_stage(row_map, x, indices):
+        stage_calls.append(indices)
+        orig_stage(row_map, x, indices)
+    runtime.kernels.stage_rows = tracked_stage
+    attn_out = torch.zeros(2, delta_profile.HIDDEN, 1)
+    src = torch.zeros(2, 2048)
+    runtime.attention(23, attn_out, src, torch.tensor([3, 1]))
+    assert len(stage_calls) == 1 and runtime.row_map[:2].tolist() == [3, 1]
+    runtime.attention(23, attn_out, src, None)
+    assert len(stage_calls) == 1 and runtime.row_map[:2].tolist() == [0, 1]

@@ -42,11 +42,11 @@ def set_cache_key(applied, profiles, model_identity, original=None):
     if not applied.low_rank:
         return cache_key(applied.primary, profiles, model_identity, original)
     primary = applied.primary
+    low_rank = sorted([selection.name, selection.digest, selection.scale.hex()] for selection in applied.low_rank)
     material = json.dumps([
         'flashalign.profile-set.v1', model_identity,
         None if primary is None else [primary.name, primary.digest, primary.scale.hex(), primary.generation],
-        [[selection.name, selection.digest, selection.scale.hex()] for selection in applied.low_rank],
-        list(applied.names), original], sort_keys=True, separators=(',', ':'))
+        low_rank, original], sort_keys=True, separators=(',', ':'))
     # A different prefix and shape: no caller-supplied salt can name this namespace.
     return 'flashalign-set:' + hashlib.sha256(material.encode()).hexdigest()
 

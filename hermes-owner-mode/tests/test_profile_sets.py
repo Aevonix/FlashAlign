@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 import httpx
 
@@ -76,7 +77,8 @@ class Declarations(unittest.TestCase):
         self.assertEqual(selected(rules, 'focus,careful'), rules[:2])
         self.assertEqual(selected(rules, 'off'), ())
         self.assertEqual(applied(rules, 'focus,owner-test'), (rules[0], rules[2]))
-        for effective in ('off', 'none', '', None, 'unknown'):
+        for effective in ('off', 'none', '', None, 'unknown', 'focus,unknown', 'focus,focus',
+                          'careful,focus', 'focus,', ',focus', 'focus,off'):
             with self.subTest(effective=effective):
                 self.assertEqual(applied(rules, effective), ())
         legacy = route_profiles({'profile': 'legacy, name'})
@@ -233,6 +235,51 @@ class DigestPins(SetProxy):
         with self.assertNoLogs('owner_mode.proxy', 'WARNING'):
             self.send(session='other', turn='u')
         self.assertIsNone(self.rows[-1]['digest_drift'])
+
+    def test_digest_drift_on_required_or_always_on_returns_502_before_streaming(self):
+        self.engine.digests = {'focus': 'a' * 64, 'careful': 'b' * 64, 'owner-test': 'd' * 64}
+        self.engine.server.handle_error = lambda *_: None
+        self.store.set_mode('always_on')
+        self.body = {**self.body, 'stream': True}
+        with self.assertLogs('owner_mode.proxy', 'ERROR'):
+            response = self.send(session='always', turn='drift')
+        self.assertEqual(response.status_code, 502)
+        self.assertNotIn('data:', response.text)
+        self.assertEqual(self.rows[-1]['decision'], 'always_on_digest_drift')
+        self.assertEqual(self.rows[-1]['digest_drift'], 'owner-test')
+
+        self.store.set_mode('verified')
+        self.proxy.close()
+        required_routes = {'head': {'upstream': self.engine.base_url,
+                                    'profiles': [{'name': 'focus', 'access': 'always', 'digest': 'a' * 64},
+                                                 {'name': 'owner-test', 'fail': 'required', 'digest': 'c' * 64}]}}
+        self.proxy = ProviderProxy(self.policy, required_routes, self.key, approvals=self.store,
+                                   audit=lambda row: (self.rows.append(row), self.audit_recorded.set()))
+        self.proxy.start()
+        self.addCleanup(self.proxy.close)
+        self.runtime = Runtime(self.policy, self.proxy)
+        with self.assertLogs('owner_mode.proxy', 'ERROR'):
+            response = self.send(verified=True, session='req', turn='drift')
+        self.assertEqual(response.status_code, 502)
+        self.assertNotIn('data:', response.text)
+        self.assertEqual(self.rows[-1]['decision'], 'required_digest_drift')
+
+    def test_extra_or_duplicate_effective_header_returns_502_and_0_1_scales_classify_as_bad_scale(self):
+        from owner_mode.proxy import owner_400_case
+        for msg in ('owner_mode_scale must be a number in (0, 1]',
+                    'owner_mode_scale must hold one number in (0, 1] per profile'):
+            raw = json.dumps({'error': {'code': 'invalid_owner_mode', 'message': msg}}).encode()
+            self.assertEqual(owner_400_case(raw), 'bad_scale')
+        with mock.patch.object(Engine, 'verify',
+                               return_value=('focus,focus', 'valid')):
+            response = self.send(verified=True, session='dup', turn='x')
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(self.rows[-1]['decision'], 'unexpected_profile_confirmed')
+        with mock.patch.object(Engine, 'verify',
+                               return_value=('focus,careful,rogue', 'valid')):
+            response = self.send(verified=True, session='extra', turn='x')
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(self.rows[-1]['decision'], 'unexpected_profile_confirmed')
 
     def test_a_pin_the_engine_gives_no_digest_for_is_marked_unchecked(self):
         response = self.send(verified=True)

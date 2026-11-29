@@ -121,7 +121,7 @@ class Client:
     No identity claim in model input is interpreted by this client.
     """
     def __init__(self, base_url, model, *, key_file=None, api_key_file=None, timeout=300, transport=None,
-                 mode='verified', profile=None, gateway=False, keepalive_expiry=1.0, max_sse_event_bytes=None):
+                 mode='verified', profile=None, gateway=False, keepalive_expiry=30.0, max_sse_event_bytes=None):
         url = urlsplit(base_url)
         if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError('Use an HTTP(S) model URL without credentials, query or fragment')

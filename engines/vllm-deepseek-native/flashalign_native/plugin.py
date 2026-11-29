@@ -187,9 +187,10 @@ def register():
                     from .native_profile import validate_native_selection
                     validate_native_selection(profile, scale)
                 self._flashalign_selections[request.req_id] = Selection(name, profile.digest, float(scale), generation)
-            for feature in request.mm_features:
-                if feature.data is not None and 'types' in feature.data:
-                    self._flashalign_mm_types[feature.identifier] = feature.data['types'].data.detach().clone().flatten()
+            if getattr(self, '_flashalign_native_runtime', None) is None:
+                for feature in request.mm_features:
+                    if feature.data is not None and 'types' in feature.data:
+                        self._flashalign_mm_types[feature.identifier] = feature.data['types'].data.detach().clone().flatten()
         return result
     GPUModelRunner.add_requests = add
 

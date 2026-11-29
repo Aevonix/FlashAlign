@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Commercial licensing: see COMMERCIAL.md in the FlashAlign repository.
 """ASGI boundary for exact-body authentication and vLLM request metadata."""
+import asyncio
+import hashlib
 import json
 import os
-import asyncio
 from pathlib import Path
 
 from .core import FieldError, Selection, load_key, load_profiles
@@ -114,7 +115,7 @@ class OwnerMiddleware:
         headers=[v.decode('ascii','replace') for k,v in scope.get('headers',[]) if k.lower()==b'x-owner-mode-auth']
         lease = None
         try:
-            applied=authorize_set(self.gate,self.low_rank,raw,body,headers)
+            applied=await asyncio.to_thread(authorize_set,self.gate,self.low_rank,raw,body,headers)
             selection=applied.primary
             if selection is not None and getattr(self.profiles[selection.name], 'is_native_wo', False):
                 from .native_profile import validate_native_selection
@@ -143,7 +144,13 @@ class OwnerMiddleware:
                         # Processor and GPU encoder caches inherit an authenticated
                         # model/profile/strength namespace; callers cannot forge it.
                         source=part.get('image_url',part.get('input_image'))
-                        part['uuid']=set_cache_key(applied,self.profiles,self.model,['image',part.get('uuid'),source])
+                        if isinstance(source,str):
+                            image_identity=hashlib.sha256(source.encode()).hexdigest()
+                        elif isinstance(source,dict) and isinstance(source.get('url'),str):
+                            image_identity={**source,'url':hashlib.sha256(source['url'].encode()).hexdigest()}
+                        else:
+                            image_identity=source
+                        part['uuid']=set_cache_key(applied,self.profiles,self.model,['image',part.get('uuid'),image_identity])
         except FieldError as error:
             if lease is not None: lease.close()
             return await self.reply(send,400,{'error':{'code':'invalid_owner_mode','type':'invalid_request_error',

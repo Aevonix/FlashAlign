@@ -59,12 +59,21 @@ jobs:
           python -m unittest discover -s packaging -p 'test_*.py'
           python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$RUNNER_TEMP/flashalign-wheel" .
           python packaging/check_wheel.py "$RUNNER_TEMP"/flashalign-wheel/aevonix_flashalign-*.whl
+      - name: Engine kit synchronization checks
+        run: |
+          python engines/common/sync_auth.py --check
+          python engines/common/sync_lifecycle.py --check
       - name: Shared engine gate and replay tests
         env:
           PYTHONPATH: engines/common
         run: python -m unittest discover -s engines/tests
       - name: SGLang lifecycle protocol tests
         run: python -m unittest discover -s engines/common -p test_sglang_lifecycle.py
+      - name: SGLang Qwen4 contract tests
+        env:
+          PYTHONPATH: engines/sglang-qwen4
+          CUDA_VISIBLE_DEVICES: ''
+        run: python -m pytest -q engines/sglang-qwen4/tests
       - name: Portable benchmark evidence
         if: matrix.python == '3.12'
         working-directory: benchmarks/evidence/qwen-sglang-20261101
@@ -75,23 +84,33 @@ jobs:
         if: matrix.python == '3.12'
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.13.0+cpu'
-          python -m pip install 'safetensors==0.8.0'
+          python -m pip install 'safetensors==0.8.0' 'gguf==0.19.0'
       - name: Verify CPU tensor test dependency
         if: matrix.python == '3.12'
-        run: python -c "import torch, safetensors; assert torch.__version__ == '2.13.0+cpu'; assert safetensors.__version__ == '0.8.0'"
-      - name: Projection generation and failed-hook rollback tests
+        run: python -c "import gguf, torch, safetensors; assert torch.__version__ == '2.13.0+cpu'; assert safetensors.__version__ == '0.8.0'"
+      - name: Projection generation, runtime, and rollback tests
         if: matrix.python == '3.12'
         env:
           PYTHONPATH: engines/vllm
           CUDA_VISIBLE_DEVICES: ''
-        run: python -m pytest -q engines/vllm/tests/test_generations.py
-      - name: SGLang graph-generation contract tests
+        run: python -m pytest -q engines/vllm/tests
+      - name: SGLang runtime and graph-generation contract tests
         if: matrix.python == '3.12'
         env:
           PYTHONPATH: engines/sglang
           CUDA_VISIBLE_DEVICES: ''
-        run: python -m pytest -q engines/sglang/tests/test_graph_contract.py
+        run: python -m pytest -q engines/sglang/tests
+      - name: SGLang GLM-5.3-Flash runtime and metadata tests
+        if: matrix.python == '3.12'
+        env:
+          PYTHONPATH: engines/sglang-glm53-flash
+          CUDA_VISIBLE_DEVICES: ''
+        run: python -m pytest -q engines/sglang-glm53-flash/tests
+      - name: llama.cpp backend and lifecycle tests
+        if: matrix.python == '3.12'
+        run: python -m pytest -q engines/llamacpp/tests
       - name: Native DeepSeek contract and lifecycle tests
+        if: matrix.python == '3.12'
         run: python -m pytest -q engines/vllm-deepseek-native/tests
       - name: Shell and JavaScript syntax
         run: |
