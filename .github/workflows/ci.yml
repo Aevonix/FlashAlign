@@ -69,11 +69,6 @@ jobs:
         run: python -m unittest discover -s engines/tests
       - name: SGLang lifecycle protocol tests
         run: python -m unittest discover -s engines/common -p test_sglang_lifecycle.py
-      - name: SGLang Qwen4 contract tests
-        env:
-          PYTHONPATH: engines/sglang-qwen4
-          CUDA_VISIBLE_DEVICES: ''
-        run: python -m pytest -q engines/sglang-qwen4/tests
       - name: Portable benchmark evidence
         if: matrix.python == '3.12'
         working-directory: benchmarks/evidence/qwen-sglang-20261101
@@ -106,6 +101,12 @@ jobs:
           PYTHONPATH: engines/sglang-glm53-flash
           CUDA_VISIBLE_DEVICES: ''
         run: python -m pytest -q engines/sglang-glm53-flash/tests
+      - name: SGLang Qwen4 contract tests
+        if: matrix.python == '3.12'
+        env:
+          PYTHONPATH: engines/sglang-qwen4
+          CUDA_VISIBLE_DEVICES: ''
+        run: python -m pytest -q engines/sglang-qwen4/tests
       - name: llama.cpp backend and lifecycle tests
         if: matrix.python == '3.12'
         run: python -m pytest -q engines/llamacpp/tests
