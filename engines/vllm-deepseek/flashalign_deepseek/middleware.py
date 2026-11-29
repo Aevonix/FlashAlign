@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Commercial licensing: see COMMERCIAL.md in the FlashAlign repository.
 """ASGI boundary for exact-body authentication and vLLM request metadata."""
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -66,7 +67,7 @@ class OwnerMiddleware:
                 'type':'invalid_request_error','param':'messages','message':'messages must be an array'}})
         headers=[v.decode('ascii','replace') for k,v in scope.get('headers',[]) if k.lower()==b'x-owner-mode-auth']
         try:
-            selection=self.gate.authorize(raw,body,headers) if path in routes else None
+            selection=await asyncio.to_thread(self.gate.authorize,raw,body,headers) if path in routes else None
             if selection is not None and ('prompt_embeds' in body or 'prompt_embeddings' in body):
                 raise FieldError('Owner mode does not accept precomputed input embeddings')
             for message in messages:

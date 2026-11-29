@@ -8,7 +8,6 @@ uses the Python standard library and contains no profile or model logic.
 """
 from __future__ import annotations
 
-from contextlib import closing
 import hashlib
 import hmac
 import math
@@ -17,6 +16,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import threading
 import time
 
 
@@ -55,7 +55,7 @@ class ReplayStore:
     no group/other permissions. Keep this path stable while reusing a key.
     """
 
-    def __init__(self, path, key: bytes, *, capacity=100_000, timeout=0.25, clock=time.time):
+    def __init__(self, path, key: bytes, *, capacity=100_000, timeout=0.25, clock=time.time, cleanup_interval=60.0):
         if not isinstance(key, bytes) or len(key) != 32:
             raise ValueError('Replay namespace requires a 32-byte deployment key')
         if type(capacity) is not int or capacity < 1:
@@ -64,26 +64,38 @@ class ReplayStore:
             raise ValueError('Invalid replay lock timeout')
         self.path = Path(path).absolute()
         self.capacity, self.timeout, self.clock = capacity, timeout, clock
+        self._cleanup_interval = cleanup_interval
         self.namespace = hmac.digest(key, b'FlashAlign replay namespace v1', 'sha256')
         self._nonce_key = hmac.digest(key, b'FlashAlign replay nonce key v1', 'sha256')
         self._identity = None
+        self._lock = threading.Lock()
+        self._connection = None
+        self._last_cleanup = -math.inf
+        self._count = None
+        self._data_version = None
         try:
             self._check_private_path(create=True)
-            with closing(self._connect()) as connection, connection:
-                version = connection.execute('PRAGMA user_version').fetchone()[0]
-                if version not in (0, 1):
-                    raise ReplayStoreError('Unsupported replay schema')
-                connection.execute('''CREATE TABLE IF NOT EXISTS replay_nonces (
-                    namespace BLOB NOT NULL CHECK(length(namespace)=32),
-                    nonce_digest BLOB NOT NULL CHECK(length(nonce_digest)=32),
-                    expires_at REAL NOT NULL,
-                    PRIMARY KEY(namespace, nonce_digest)
-                ) WITHOUT ROWID''')
-                connection.execute('CREATE INDEX IF NOT EXISTS replay_expiry ON replay_nonces(expires_at)')
-                columns = [(r[1], r[2], r[3], r[5]) for r in connection.execute('PRAGMA table_info(replay_nonces)')]
-                if columns != [('namespace', 'BLOB', 1, 1), ('nonce_digest', 'BLOB', 1, 2), ('expires_at', 'REAL', 1, 0)]:
-                    raise ReplayStoreError('Invalid replay schema')
-                connection.execute('PRAGMA user_version=1')
+            connection = self._connect()
+            try:
+                with connection:
+                    version = connection.execute('PRAGMA user_version').fetchone()[0]
+                    if version not in (0, 1):
+                        raise ReplayStoreError('Unsupported replay schema')
+                    connection.execute('''CREATE TABLE IF NOT EXISTS replay_nonces (
+                        namespace BLOB NOT NULL CHECK(length(namespace)=32),
+                        nonce_digest BLOB NOT NULL CHECK(length(nonce_digest)=32),
+                        expires_at REAL NOT NULL,
+                        PRIMARY KEY(namespace, nonce_digest)
+                    ) WITHOUT ROWID''')
+                    connection.execute('CREATE INDEX IF NOT EXISTS replay_expiry ON replay_nonces(expires_at)')
+                    columns = [(r[1], r[2], r[3], r[5]) for r in connection.execute('PRAGMA table_info(replay_nonces)')]
+                    if columns != [('namespace', 'BLOB', 1, 1), ('nonce_digest', 'BLOB', 1, 2), ('expires_at', 'REAL', 1, 0)]:
+                        raise ReplayStoreError('Invalid replay schema')
+                    connection.execute('PRAGMA user_version=1')
+                self._connection = connection
+            except BaseException:
+                connection.close()
+                raise
         except (OSError, sqlite3.Error) as error:
             raise ReplayStoreError('Replay store unavailable') from error
 
@@ -113,16 +125,27 @@ class ReplayStore:
 
     def _connect(self):
         # The checked parent is private, so untrusted users cannot replace the
-        # database path or its SQLite rollback journal between these operations.
+        # database path or its SQLite WAL/SHM files between these operations.
         self._check_private_path()
-        connection = sqlite3.connect(self.path, timeout=self.timeout)
+        connection = sqlite3.connect(self.path, timeout=self.timeout, check_same_thread=False)
         try:
-            connection.execute('PRAGMA journal_mode=DELETE')
-            connection.execute('PRAGMA synchronous=FULL')
+            if connection.execute('PRAGMA journal_mode').fetchone()[0].lower() != 'wal':
+                connection.execute('PRAGMA journal_mode=WAL')
+            connection.execute('PRAGMA synchronous=NORMAL')
         except sqlite3.Error:
             connection.close()
             raise
         return connection
+
+    def close(self):
+        """Close the cached SQLite connection."""
+        with self._lock:
+            connection = self._connection
+            self._connection = None
+            self._count = None
+            self._data_version = None
+        if connection is not None:
+            connection.close()
 
     def consume(self, nonce: str, expires_at: float, *, now=None) -> bool:
         """Return true once; return false on replay, full storage or any failure."""
@@ -133,26 +156,56 @@ class ReplayStore:
                 or expires_at < current or expires_at > current + 121):
             return False
         digest = hmac.digest(self._nonce_key, nonce.encode('ascii'), 'sha256')
-        connection = None
-        try:
-            connection = self._connect()
-            connection.execute('BEGIN IMMEDIATE')
-            connection.execute('DELETE FROM replay_nonces WHERE expires_at < ?', (current,))
-            if connection.execute('SELECT count(*) FROM replay_nonces').fetchone()[0] >= self.capacity:
-                connection.rollback()
+        with self._lock:
+            connection = None
+            try:
+                self._check_private_path()
+                if self._connection is None:
+                    self._connection = self._connect()
+                connection = self._connection
+                connection.execute('BEGIN IMMEDIATE')
+                version = connection.execute('PRAGMA data_version').fetchone()[0]
+                needs_cleanup = (
+                    self._count is None
+                    or current < self._last_cleanup
+                    or current - self._last_cleanup >= self._cleanup_interval
+                )
+                if needs_cleanup or version != self._data_version:
+                    if needs_cleanup:
+                        connection.execute('DELETE FROM replay_nonces WHERE expires_at < ?', (current,))
+                        self._last_cleanup = current
+                    self._count = connection.execute('SELECT count(*) FROM replay_nonces').fetchone()[0]
+                if self._count >= self.capacity:
+                    if not needs_cleanup:
+                        connection.execute('DELETE FROM replay_nonces WHERE expires_at < ?', (current,))
+                        self._last_cleanup = current
+                        self._count = connection.execute('SELECT count(*) FROM replay_nonces').fetchone()[0]
+                    if self._count >= self.capacity:
+                        self._data_version = connection.execute('PRAGMA data_version').fetchone()[0]
+                        connection.rollback()
+                        return False
+                cursor = connection.execute('INSERT OR IGNORE INTO replay_nonces VALUES (?, ?, ?)',
+                                            (self.namespace, digest, expires_at))
+                accepted = cursor.rowcount == 1
+                if accepted:
+                    self._count += 1
+                connection.commit()
+                self._data_version = connection.execute('PRAGMA data_version').fetchone()[0]
+                return accepted
+            except (OSError, ReplayStoreError):
+                if self._connection is not None:
+                    try:
+                        self._connection.close()
+                    except sqlite3.Error:
+                        pass
+                    self._connection = None
+                self._count = None
                 return False
-            cursor = connection.execute('INSERT OR IGNORE INTO replay_nonces VALUES (?, ?, ?)',
-                                        (self.namespace, digest, expires_at))
-            accepted = cursor.rowcount == 1
-            connection.commit()
-            return accepted
-        except (OSError, sqlite3.Error, ReplayStoreError):
-            if connection is not None:
-                try:
-                    connection.rollback()
-                except sqlite3.Error:
-                    pass
-            return False
-        finally:
-            if connection is not None:
-                connection.close()
+            except sqlite3.Error:
+                if connection is not None:
+                    try:
+                        connection.rollback()
+                    except sqlite3.Error:
+                        pass
+                self._count = None
+                return False

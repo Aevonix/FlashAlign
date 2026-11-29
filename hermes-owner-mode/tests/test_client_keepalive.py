@@ -51,15 +51,23 @@ class KeepaliveTests(unittest.TestCase):
     def request(client):
         return client.chat([{'role': 'user', 'content': 'Synthetic connection test.'}], max_tokens=1)
 
-    def test_default_reuses_recent_connection_then_expires_before_five_seconds(self):
+    def test_default_reuses_recent_connection_and_short_explicit_expiry_closes_idle(self):
         with Client(self.url, 'fixture') as client:
+            self.assertEqual(client.http._transport._pool._keepalive_expiry, 30.0)
             self.request(client)
             self.request(client)
             self.assertEqual(self.calls[0][0], self.calls[1][0])
             time.sleep(1.1)
             self.request(client)
         self.assertEqual(len(self.calls), 3)
-        self.assertNotEqual(self.calls[1][0], self.calls[2][0])
+        self.assertEqual(self.calls[1][0], self.calls[2][0])
+
+        with Client(self.url, 'fixture', keepalive_expiry=0.2) as client:
+            self.request(client)
+            time.sleep(0.35)
+            self.request(client)
+        self.assertEqual(len(self.calls), 5)
+        self.assertNotEqual(self.calls[3][0], self.calls[4][0])
 
     def test_override_retains_connection_and_supplied_transport(self):
         with Client(self.url, 'fixture', keepalive_expiry=10) as client:

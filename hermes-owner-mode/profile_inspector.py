@@ -16,7 +16,7 @@ if not __package__:
     sys.modules[spec.name] = package
     spec.loader.exec_module(package)
 
-from owner_mode.profiles import ProfileWorkLimit, validate_profile
+from owner_mode.profiles import ProfileWorkLimit, profile_fingerprint, validate_profile
 from owner_mode.terminal_ui import clean_text
 
 
@@ -39,6 +39,7 @@ def inspect_profile(path, *, max_basis_work=DEFAULT_BASIS_WORK):
             'name': checked['name'], 'model': model, 'compatible_models': compatible,
             'transform': checked['transform'], 'profile_schema': checked['schema'] or 'standard',
             'requires': checked['requires'],
+            'profile_digest': checked.get('profile_digest') or profile_fingerprint(checked),
             'hashes': checked['hashes'], **audit,
             'basis_count': len(basis), 'basis_rows': sum(row['rank'] for row in basis),
             'maximum_rank': max((row['rank'] for row in basis), default=0),
@@ -72,6 +73,7 @@ def render(report, details=False):
             'File and numerical validation: passed',
             'Supplied checksums: ' + report['assessment']['supplied_checksums'].replace('_', ' '),
             'Runtime compatibility, model quality and semantic safety: not assessed',
+            'Profile digest: ' + report['profile_digest'],
             'SHA-256 profile.json: ' + report['hashes']['profile.json'],
             'SHA-256 '+report.get('payload_file', 'profile.safetensors')+': ' +
             report['hashes'][report.get('payload_file', 'profile.safetensors')]]

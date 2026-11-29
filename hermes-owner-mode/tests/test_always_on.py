@@ -201,6 +201,23 @@ class AlwaysOnProxy(unittest.TestCase):
         self.assertEqual(self.send(proxy=proxy).headers['X-Owner-Mode-Effective'], 'owner-test')
         self.assertFalse(bridge.policy.owner_turn('s', 't'))
 
+    def test_mtime_cache_reuses_unchanged_reads_and_invalidates_on_change(self):
+        from owner_mode import proxy as proxy_module
+        with mock.patch.object(proxy_module, 'read_key', wraps=proxy_module.read_key) as key_reader, \
+                mock.patch.object(self.store, 'read', wraps=self.store.read) as store_reader:
+            self.assertEqual(self.send().status_code, 200)
+            self.assertEqual(self.send().status_code, 200)
+            self.assertEqual(key_reader.call_count, 1)
+            self.assertEqual(store_reader.call_count, 1)
+            self.store.set_enabled(False)
+            self.assertEqual(self.send().headers['X-Owner-Mode-Effective'], 'off')
+            self.assertEqual(self.send().headers['X-Owner-Mode-Effective'], 'off')
+            self.assertEqual(store_reader.call_count, 3)
+            self.store.set_enabled(True)
+            self.key.chmod(0o644)
+            self.assertEqual(self.send().status_code, 502)
+            self.assertEqual(key_reader.call_count, 2)
+
 
 class AlwaysOnClient(unittest.TestCase):
     def setUp(self):

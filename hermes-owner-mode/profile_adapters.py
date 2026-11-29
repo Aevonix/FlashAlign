@@ -201,18 +201,6 @@ def artifact_formats():
         return _formats
 
 
-def register_operator(adapter):
-    global _operators
-    with _lock:
-        _operators = _operators.with_adapter(adapter)
-
-
-def register_artifact_format(adapter):
-    global _formats
-    with _lock:
-        _formats = _formats.with_adapter(adapter)
-
-
 @contextmanager
 def using_profile_adapters(*, operators=None, formats=None):
     """Scoped registry injection for trusted setup code and contract tests."""

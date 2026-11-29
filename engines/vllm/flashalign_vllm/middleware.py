@@ -94,7 +94,7 @@ class OwnerMiddleware:
         headers=[v.decode('ascii','replace') for k,v in scope.get('headers',[]) if k.lower()==b'x-owner-mode-auth']
         lease = None
         try:
-            selection=self.gate.authorize(raw,body,headers) if path in routes else None
+            selection=await asyncio.to_thread(self.gate.authorize,raw,body,headers) if path in routes else None
             if selection is not None and ('prompt_embeds' in body or 'prompt_embeddings' in body):
                 raise FieldError('Owner mode does not accept precomputed input embeddings')
         except FieldError as error:
