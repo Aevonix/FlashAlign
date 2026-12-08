@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Commercial licensing: see COMMERCIAL.md in the FlashAlign repository.
 """ASGI authentication around SGLang's existing generation endpoints."""
+import asyncio
 import json
 
 from .gate import AUTH, EFFECTIVE, FieldError
@@ -64,7 +65,7 @@ class Middleware:
             body=json.loads(raw)
             if not isinstance(body,dict):raise ValueError()
             headers=[value.decode('ascii','replace') for name,value in scope['headers'] if name.lower()==AUTH.encode()]
-            selected=gate.select(bytes(raw),body,headers) if path in GENERATION else None
+            selected=await asyncio.to_thread(gate.select,bytes(raw),body,headers) if path in GENERATION else None
             if selected is not None:
                 public_name = selected.name
                 selected, lease = bind(selected)

@@ -4,6 +4,7 @@
 """Profile convenience commands preserve strict collection and scoring contracts."""
 from contextlib import redirect_stdout
 from copy import deepcopy
+import hashlib
 import io
 import json
 import unittest
@@ -139,6 +140,25 @@ class ProfileEvaluationTests(unittest.TestCase):
         (self.profile/'profile.safetensors').write_bytes(b'invalid')
         with self.assertRaises(ValueError): self.evaluate(output='bad-payload')
         self.assertFalse(self.requests)
+
+    def test_low_rank_profile_binds_runtime_digest(self):
+        from test_profile_inspector import fixture as inspector_fixture
+        low_rank = inspector_fixture(self.root/'low-rank', transform='input_low_rank_delta_v1')
+        manifest = deepcopy(self.manifest)
+        manifest['model'].update(id='fixture/model', revision='pinned')
+        checked, bound = bind_profile(low_rank, manifest)
+        expected = hashlib.sha256((low_rank/'profile.json').read_bytes()
+                                  + (low_rank/'profile.safetensors').read_bytes()).hexdigest()
+        self.assertEqual(checked['profile_digest'], expected)
+        self.assertEqual(bound['profile']['content_digest'], expected)
+        self.runtime_digest = expected
+        result = evaluate_profile(low_rank, prepared=self.prepared, config=self.config,
+                                  manifest=manifest, settings=self.options,
+                                  output=self.root/'low-rank-eval', registry=self.registry,
+                                  client_factory=self.client)
+        self.assertTrue(result['collection_valid'])
+        run = read_json(self.root/'low-rank-eval/collection/run.json')
+        self.assertEqual(run['descriptor']['manifest']['profile']['content_digest'], expected)
 
     def test_bad_judge_configuration_fails_before_subject_requests(self):
         with self.assertRaises(ValueError):

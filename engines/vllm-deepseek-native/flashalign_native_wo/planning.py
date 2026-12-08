@@ -70,17 +70,6 @@ def request_owners(request_ids: list[str], selections: Mapping[str, Selection],
                  for r in request_ids)
 
 
-@dataclass(frozen=True)
-class GraphIdentity:
-    profile_digest: str
-    execution_class: ExecutionClass
-
-    def __post_init__(self):
-        _identity("native", self.profile_digest)
-        if type(self.execution_class) is not ExecutionClass:
-            raise ValueError("Unknown execution class")
-
-
 def expand_capture_descriptors(descriptors, *, enabled: bool):
     """Duplicate dataclass graph descriptors on a dedicated identity field.
 

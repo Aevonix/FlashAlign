@@ -10,10 +10,6 @@ import stat
 import struct
 
 
-def _read_json(path):
-    return json.loads(Path(path).read_bytes())
-
-
 def _stat(fd):
     s = os.fstat(fd)
     if not stat.S_ISREG(s.st_mode):

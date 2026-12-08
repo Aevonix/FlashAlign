@@ -117,13 +117,6 @@ def engine_adapters():
         return _registry
 
 
-def register_engine_adapter(adapter):
-    """Register trusted installed code; duplicate IDs cannot replace a backend."""
-    global _registry
-    with _lock:
-        _registry = _registry.with_adapter(adapter)
-
-
 @contextmanager
 def using_engine_adapters(registry):
     """Temporarily install a registry snapshot during setup/testing."""

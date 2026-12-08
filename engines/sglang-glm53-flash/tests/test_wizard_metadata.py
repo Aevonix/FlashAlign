@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import yaml
+
 KIT = Path(__file__).resolve().parents[1]
 REPO = KIT.parents[1]
 sys.path.insert(0, str(REPO / 'hermes-owner-mode/tests'))
@@ -40,7 +42,7 @@ class WizardMetadata(unittest.TestCase):
                 with patch.object(wizard, 'free_port', side_effect=(18134, 18135)):
                     wizard.provision(home, ['hermes', 'openclaw'], 'http://127.0.0.1:18136/v1',
                                      model, 'synthetic-profile', [], True, model_info=info)
-                hermes = json.loads(hp.read_text())
+                hermes = yaml.safe_load(hp.read_text())
                 openclaw = json.loads(op.read_text())
                 hroute = hermes['plugins']['entries']['owner-mode']['settings']['routes']['head']
                 oroute = json.loads((home / '.config/owner-mode/openclaw-bridge.json').read_text())['routes']['head']

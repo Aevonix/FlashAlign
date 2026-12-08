@@ -339,3 +339,35 @@ def test_reasoning_none_overrides_both_native_thinking_aliases():
         normalize_chat_request({'reasoning_effort':'none','chat_template_kwargs':{'thinking':True}})
     with pytest.raises(ValueError):
         normalize_chat_request({'chat_template_kwargs':{'thinking':True,'enable_thinking':False}})
+
+
+def test_verify_checkpoint_hashes_shards_in_parallel_with_thread_pool(tmp_path):
+    import hashlib
+    import concurrent.futures
+    from flashalign_native import verify_checkpoint
+    model_dir = tmp_path / 'model'
+    model_dir.mkdir()
+    shards = {}
+    for index in range(4):
+        name = f'shard-{index}.safetensors'
+        raw = (f'payload-{index}' * 100).encode()
+        (model_dir / name).write_bytes(raw)
+        shards[name] = {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+    pins = {'model': 'fixture/model', 'revision': 'rev-1', 'metadata_sha256': {}, 'shards': shards}
+    receipt = tmp_path / 'receipt.json'
+    max_workers_seen = []
+    orig_pool = verify_checkpoint.ThreadPoolExecutor
+    def wrapped_pool(*args, **kwargs):
+        max_workers_seen.append(kwargs.get('max_workers'))
+        return orig_pool(*args, **kwargs)
+    from unittest import mock
+    progress_updates = []
+    with mock.patch.object(verify_checkpoint, 'ThreadPoolExecutor', side_effect=wrapped_pool):
+        result = verify_checkpoint.verify(model_dir, receipt, pins, fill=True,
+                                          progress=lambda c, t, r: progress_updates.append((c, t, r)))
+    assert result == {'verified': True, 'model': {'id': 'fixture/model', 'revision': 'rev-1'},
+                      'shards': 4, 'rehashed_shards': 4}
+    assert max_workers_seen == [4]
+    assert progress_updates[-1] == (4, 4, 4)
+    # Cached receipt completes cleanly without spawning worker threads.
+    assert verify_checkpoint.verify(model_dir, receipt, pins)['rehashed_shards'] == 0

@@ -6,7 +6,8 @@ from http.cookiejar import CookieJar, DefaultCookiePolicy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
-import math
+import os
+from pathlib import Path
 import threading
 import time
 from urllib.parse import urlsplit
@@ -16,24 +17,30 @@ import httpx
 from .auth import read_api_key, read_key, sign
 from .policy import TICKET_HEADER, CONTEXT_HEADER, canonical, strict_json, safe_identity_reason
 from .model_metadata import compatible_request, checked_request_compatibility
+from .profile_sets import (applied, digest_check, label, route_profiles, scales_sent, selected,
+                           verified_label, wire)
 
 
 logger = logging.getLogger("owner_mode.proxy")
 MAX_BODY = 64 * 1024 * 1024
 OWNER_FIELDS = ("owner_mode", "owner_mode_scale")
 # The engine's owner-related 400s share type/param/code; only `message` tells them apart. Exactly one of them means
-# "owner mode is unavailable on this server" (started without a usable key/profiles): that one alone is retried as
-# stock. Any other 400 (bad scale, unknown profile, bad type) is a configuration error and is surfaced, never demoted.
+# "owner mode is unavailable on this server" (started without a usable key/profiles): that one is retried as stock.
+# An unknown profile follows the profile's fail rule: optional profiles are dropped, a required one is surfaced.
+# Any other 400 (bad scale, bad type) is a configuration error and is surfaced, never demoted.
 # Exact full-string match, pinned to the engine build this was verified against. Any new engine build must re-check
 # these strings; a changed message means no retry and a loud surfaced 400 (the safe direction).
 UNAVAILABLE_MESSAGE = 'this server was started without owner-mode profiles: owner_mode must be "off"'
 OWNER_400_CASES = {
     UNAVAILABLE_MESSAGE: "no_profiles",
     "owner_mode_scale must be a number in (0, 2]": "bad_scale",
+    "owner_mode_scale must be a number in (0, 1]": "bad_scale",
+    "owner_mode_scale must hold one number in (0, 1] per profile": "bad_scale",
     "owner_mode names no profile this server loaded": "unknown_profile",
     'owner_mode must be "off" or an owner-mode profile name': "bad_owner_mode_type",
 }
 MAX_ERROR_BODY = 64 * 1024
+MAX_DISCOVERY_BODY = 1024 * 1024
 
 
 def owner_400_case(raw):
@@ -45,16 +52,6 @@ def owner_400_case(raw):
         return OWNER_400_CASES.get(error.get("message"), "other_owner_mode")
     except Exception:
         return "other"
-
-
-def route_scale(route):
-    """Configured per-route gain, or None. Invalid values disable owner mode on the route (fail closed)."""
-    if "owner_mode_scale" not in route:
-        return None
-    value = route["owner_mode_scale"]
-    if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 1.0:
-        raise ValueError("invalid owner_mode_scale")
-    return float(value)
 
 
 def loopback_request(headers):
@@ -93,7 +90,9 @@ class ProviderProxy:
         self.policy, self.routes, self.key_file, self.audit = policy, dict(routes), key_file, audit
         self.bridge = bridge
         self.approvals = approvals if approvals is not None else getattr(bridge, "store", None)
-        self.scales, self.disabled = {}, set()
+        self.disabled = set()
+        self._file_cache = {}
+        self._file_cache_guard = threading.Lock()
         for name, route in self.routes.items():
             if not name or not name.replace("-", "").isalnum():
                 raise ValueError("invalid route")
@@ -102,11 +101,10 @@ class ProviderProxy:
                 raise ValueError("invalid upstream")
             checked_request_compatibility(route.get('request_compatibility'))
             try:
-                self.scales[name] = route_scale(route)
+                route_profiles(route)
             except ValueError:
                 # Keep serving stock traffic; this route can never sign.
                 self.disabled.add(name)
-                self.scales[name] = None
         proxy = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -136,7 +134,7 @@ class ProviderProxy:
                     if self.headers.get("Authorization"):
                         headers["Authorization"] = self.headers["Authorization"]
                     if proxy.routes[path[1]].get('api_key_file'):
-                        headers['Authorization'] = 'Bearer ' + read_api_key(proxy.routes[path[1]]['api_key_file'])
+                        headers['Authorization'] = 'Bearer ' + proxy._read_api_key(path[1])
                     upstream = proxy.routes[path[1]]["upstream"].rstrip("/") + '/' + '/'.join(path[3:])
                     with proxy.client.stream('GET', upstream, headers=headers, timeout=httpx.Timeout(10, connect=5)) as response:
                         chunks, size = [], 0
@@ -168,7 +166,7 @@ class ProviderProxy:
                     return
                 route_name = path[1]
                 started = time.monotonic()
-                info, effective, actual, status = {}, "off", "none", 0
+                info, effective, actual, status, identity = {}, "off", "none", 0, {}
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                     if not 0 < length <= MAX_BODY or self.headers.get("Transfer-Encoding"):
@@ -181,12 +179,15 @@ class ProviderProxy:
                     if proxy.bridge:
                         ticket = proxy.bridge.ticket(self.headers.get("X-Owner-Mode-Run", ""), body, route_name, info=info)
                     outbound, headers, effective = proxy.prepare(route_name, body, ticket, info=info)
+                    declared = proxy.declared(route_name)
+                    always_on = info.get("activation_mode") == "always_on"
+                    sent = selected(declared, effective)
                     # Deliberately never forward caller-supplied owner authentication.
                     authorization = self.headers.get("Authorization")
                     if authorization:
                         headers["Authorization"] = authorization
                     if proxy.routes[route_name].get('api_key_file'):
-                        headers['Authorization'] = 'Bearer ' + read_api_key(proxy.routes[route_name]['api_key_file'])
+                        headers['Authorization'] = 'Bearer ' + proxy._read_api_key(route_name)
                     # Raw bytes are relayed without Content-Encoding, so ask the engine not to compress.
                     headers["Accept-Encoding"] = "identity"
                     upstream = proxy.routes[route_name]["upstream"].rstrip("/") + "/chat/completions"
@@ -208,30 +209,93 @@ class ProviderProxy:
                                     break
                             response.close()
                             case = owner_400_case(buffered)
-                            if (effective != "off" and case == "no_profiles"
-                                    and info.get("activation_mode") != "always_on"):
-                                # Owner mode unavailable on the engine: resend the same request ONCE as stock
-                                # (owner fields removed, unsigned). This 400 never reaches the client.
-                                logger.warning("OWNER_MODE_UNAVAILABLE route=%s: engine started without owner-mode "
-                                               "profiles answered HTTP 400; resent once with owner_mode off", route_name)
-                                info = dict(info, decision="owner_mode_unavailable")
-                                effective = "off"
+                            must = always_on or any(rule.fail == "required" for rule in sent)
+                            reduced = False
+                            if case == "unknown_profile" and len(sent) > 1 and not always_on:
+                                # One profile of the set is not loaded. Keep the profiles the engine lists, and
+                                # every required one, and resend. A required profile the engine lacks is
+                                # rejected again and surfaced below. If the engine rejects a set of optional
+                                # profiles again (a profile left between the two calls, or its list is wrong),
+                                # the stock resend below still serves the request: at most two resends.
+                                loaded = proxy.loaded_profiles(route_name, headers)
+                                kept = tuple(rule for rule in sent if rule.fail == "required"
+                                             or (loaded is not None and rule.name in loaded))
+                                if kept != sent:
+                                    logger.error("OWNER_MODE_PROFILE_DROPPED route=%s dropped=%s kept=%s: the engine "
+                                                 "does not have every profile of the set; resent once without the "
+                                                 "optional profiles it lacks", route_name,
+                                                 label(tuple(rule for rule in sent if rule not in kept)), label(kept))
+                                    info = dict(info, decision="owner_mode_profile_dropped")
+                                    outbound, headers, effective = proxy.signed(route_name, body, kept, headers)
+                                    sent, reduced = kept, True
+                                    response = send(outbound, headers)
+                                    buffered, case = None, "other"
+                                    if response.status_code == 400:
+                                        buffered = b""
+                                        for chunk in response.iter_raw():
+                                            buffered += chunk
+                                            if len(buffered) > MAX_ERROR_BODY:
+                                                buffered = buffered[:MAX_ERROR_BODY]
+                                                break
+                                        response.close()
+                                        case = owner_400_case(buffered)
+                            if (effective != "off" and not must
+                                    and case in ("no_profiles", "unknown_profile")):
+                                # The engine takes none of the optional profiles sent: resend the same request
+                                # as stock (owner fields removed, unsigned). This 400 never reaches the client.
+                                if case == "no_profiles":
+                                    logger.warning("OWNER_MODE_UNAVAILABLE route=%s: engine started without owner-mode "
+                                                   "profiles answered HTTP 400; resent once with owner_mode off",
+                                                   route_name)
+                                    info = dict(info, decision="owner_mode_unavailable")
+                                else:
+                                    logger.error("OWNER_MODE_PROFILE_DROPPED route=%s dropped=%s kept=off: the engine "
+                                                 "%s; resent once with owner_mode off", route_name, effective,
+                                                 "rejected the profiles it listed" if reduced
+                                                 else "does not have the optional profile")
+                                    info = dict(info, decision="owner_mode_profile_dropped")
+                                effective, sent = "off", ()
                                 headers = {k: v for k, v in headers.items() if k != "X-Owner-Mode-Auth"}
                                 response, buffered = send(canonical(proxy.stock(body, route_name)), headers), None
                             elif case != "other":
-                                # Never retried: a bad scale or profile must not be silently demoted to stock.
+                                # Never retried: a bad scale, a bad type or a missing required profile must not
+                                # be silently demoted to stock.
                                 logger.error("OWNER_MODE_REJECTED route=%s case=%s owner_mode_sent=%s: engine answered "
-                                             "HTTP 400; surfaced to the caller, not retried", route_name, case, effective)
+                                             "HTTP 400; surfaced to the caller, not retried%s", route_name, case,
+                                             effective, " (this engine accepts one profile per request)"
+                                             if case == "bad_owner_mode_type" and len(sent) > 1 else "")
                                 info = dict(info, decision="owner_mode_rejected_" + case)
                         status = response.status_code
                         actual = response.headers.get("X-Owner-Mode-Effective", "none")
-                        if (info.get("activation_mode") == "always_on" and 200 <= status < 300
-                                and actual != effective):
-                            info["decision"] = "always_on_unconfirmed"
-                            status = 502
-                            raise ValueError("Always On profile was not confirmed")
+                        if 200 <= status < 300 and actual != effective:
+                            confirmed = applied(sent, actual)
+                            missing = tuple(rule for rule in sent if rule not in confirmed)
+                            if always_on:
+                                info["decision"] = "always_on_unconfirmed"
+                                status = 502
+                                raise ValueError("Always On profile was not confirmed")
+                            if any(rule.fail == "required" for rule in missing):
+                                info["decision"] = "required_profile_unconfirmed"
+                                status = 502
+                                raise ValueError("Required profile was not confirmed")
+                            if actual not in ("off", "none") and not confirmed:
+                                info["decision"] = "unexpected_profile_confirmed"
+                                status = 502
+                                raise ValueError("Engine reported an unexpected effective profile")
+                            if missing:
+                                logger.warning("OWNER_MODE_UNCONFIRMED route=%s sent=%s effective=%s: the engine did "
+                                               "not confirm every optional profile", route_name, effective,
+                                               "off" if actual == "none" else label(confirmed))
                         from .client import response_metadata
                         identity = response_metadata(response, actual)
+                        if 200 <= status < 300 and sent:
+                            drifted, _ = digest_check(sent, actual, identity.get("profile_digest"))
+                            if drifted:
+                                drifted_rules = tuple(rule for rule in sent if rule.name in drifted)
+                                if always_on or any(rule.fail == "required" for rule in drifted_rules):
+                                    info["decision"] = "always_on_digest_drift" if always_on else "required_digest_drift"
+                                    status = 502
+                                    raise ValueError("Profile digest drifted")
                         self.send_response(response.status_code)
                         self.send_header("Content-Type", response.headers.get("Content-Type", "application/json"))
                         # This is the engine's decision, never an optimistic client decision.
@@ -270,7 +334,8 @@ class ProviderProxy:
                         pass
                 finally:
                     proxy.record(route_name, effective, actual, info=info, status=status,
-                                 ms=int((time.monotonic() - started) * 1000))
+                                 ms=int((time.monotonic() - started) * 1000),
+                                 digest=identity.get("profile_digest"))
 
         self.server = ThreadingHTTPServer(("127.0.0.1", int(port)), Handler)
         self.server.daemon_threads = True
@@ -318,7 +383,7 @@ class ProviderProxy:
                     self._client_context.__exit__(None, None, None)
                     self._client_context = None
 
-    def record(self, route, requested, effective, *, info=None, status=0, ms=0):
+    def record(self, route, requested, effective, *, info=None, status=0, ms=0, digest=None):
         if self.audit:
             # No prompt, caller/session identifier, key, token, header value, or
             # caller-controlled reason. Identity is used for routing, not logging.
@@ -329,8 +394,18 @@ class ProviderProxy:
             row.update({k: v for k, v in (info or {}).items() if k in row})
             row["identity_reason"] = safe_identity_reason(row["identity_reason"])
             row.update({"owner_mode_sent": requested,
-                        "owner_mode_scale_sent": self.scales.get(route) if requested != "off" else None,
-                        "effective": effective, "status": status, "ms": ms})
+                        "owner_mode_scale_sent": (scales_sent(selected(self.declared(route), requested))
+                                                  if requested != "off" else None),
+                        "effective": effective, "status": status, "ms": ms,
+                        "profile_digest": None, "digest_drift": None, "digest_unchecked": None})
+            if requested != "off":
+                # The engine's own digest for each applied profile, checked against the route's pins.
+                drifted, unchecked = digest_check(selected(self.declared(route), requested), effective, digest)
+                row.update(profile_digest=digest, digest_drift=",".join(drifted) or None,
+                           digest_unchecked=",".join(unchecked) or None)
+                if drifted:
+                    logger.error("OWNER_MODE_DIGEST_DRIFT route=%s profiles=%s: the engine applied profile content "
+                                 "that differs from the digest this route pins", route, row["digest_drift"])
             try:
                 self.audit(row)
             except Exception:
@@ -341,12 +416,92 @@ class ProviderProxy:
         result = {k: v for k, v in body.items() if k not in OWNER_FIELDS}
         return compatible_request(result, self.routes[route].get('request_compatibility')) if route else result
 
+    def declared(self, route):
+        """The route's current profile rules. A disabled or invalid route declares none."""
+        if route in self.disabled:
+            return ()
+        try:
+            return route_profiles(self.routes[route])
+        except (KeyError, ValueError):
+            return ()
+
+    def loaded_profiles(self, route, headers):
+        """Names the engine reports as loaded, or None when it cannot be asked."""
+        try:
+            auth = {"Authorization": headers["Authorization"]} if headers.get("Authorization") else {}
+            with self.client.stream("GET", self.routes[route]["upstream"].rstrip("/") + "/owner-mode/profiles",
+                                    headers=auth, timeout=httpx.Timeout(10, connect=5)) as response:
+                if response.status_code != 200:
+                    return None
+                raw = b""
+                for chunk in response.iter_bytes():
+                    raw += chunk
+                    if len(raw) > MAX_DISCOVERY_BODY:
+                        return None
+            rows = json.loads(raw)["data"]
+            return frozenset(row["name"] for row in rows if isinstance(row.get("name"), str)
+                             and row.get("loaded", True) is True)
+        except Exception:
+            return None
+
+    def _cached_file(self, category, path, loader):
+        if path is None:
+            return loader()
+        cache_key = (category, str(path))
+        with self._file_cache_guard:
+            try:
+                target = Path(path)
+                info = os.lstat(target)
+                parent = os.lstat(target.parent)
+                stamp = (
+                    parent.st_mode, parent.st_uid, parent.st_dev, parent.st_ino,
+                    info.st_mode, info.st_uid, info.st_nlink,
+                    info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                )
+            except OSError:
+                self._file_cache.pop(cache_key, None)
+                return loader()
+            cached = self._file_cache.get(cache_key)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+            try:
+                value = loader()
+            except Exception:
+                self._file_cache.pop(cache_key, None)
+                raise
+            self._file_cache[cache_key] = (stamp, value)
+            return value
+
+    def _read_signing_key(self):
+        return self._cached_file('signing_key', self.key_file, lambda: read_key(self.key_file))
+
+    def _read_api_key(self, route):
+        path = self.routes[route]['api_key_file']
+        return self._cached_file('api_key', path, lambda: read_api_key(path))
+
+    def _read_approvals(self):
+        if self.approvals is None:
+            return None
+        return self._cached_file('approvals', getattr(self.approvals, 'path', None),
+                                 lambda: self.approvals.read(require_existing=True))
+
+    def signed(self, route, body, rules, headers):
+        """Final wire bytes for an already selected subset of the route's profiles; stock when it is empty."""
+        headers = {k: v for k, v in headers.items() if k != "X-Owner-Mode-Auth"}
+        if not rules:
+            return canonical(self.stock(body, route)), headers, "off"
+        final = self.stock(body, route)
+        final.update(wire(rules))
+        raw = canonical(final)
+        headers["X-Owner-Mode-Auth"] = sign(self._read_signing_key(), raw)
+        return raw, headers, label(rules)
+
     def prepare(self, route, body, ticket="", *, info=None):
-        mode = "off"
+        rules = ()
         headers = {"Content-Type": "application/json"}
         # Read the local operator policy on every request, including requests
         # without harness middleware. No identity proof is manufactured here.
-        state = self.approvals.read(require_existing=True) if self.approvals is not None else None
+        state = self._read_approvals()
         enabled = state is None or state["enabled"]
         always_on = state is not None and state["mode"] == "always_on"
         if info is not None:
@@ -357,34 +512,44 @@ class ProviderProxy:
                 info["decision"] = "always_on"
         if not enabled:
             return canonical(self.stock(body, route)), headers, "off"
+        declared = self.declared(route)
+        if always_on:
+            rules = declared
+        else:
+            # A ticket grants exactly this route's verified profiles. Profiles with the
+            # "always" rule need no ticket and no identity. A ticket is spent even when
+            # the route has nothing to grant.
+            wanted = verified_label(declared)
+            try:
+                granted = self.policy.consume(ticket, body, route, info=info) if ticket else "off"
+            except Exception:
+                granted = "off"
+            verified = wanted != "off" and granted == wanted
+            rules = tuple(rule for rule in declared if rule.access == "always" or verified)
+        required = always_on or any(rule.fail == "required" for rule in rules)
         try:
-            if always_on:
-                candidate = self.routes[route].get("profile")
-            else:
-                candidate = self.policy.consume(ticket, body, route, info=info) if ticket else "off"
-            if (candidate == self.routes[route].get("profile") and candidate != "off"
-                    and isinstance(candidate, str) and candidate
-                    and route not in self.disabled):
-                key = read_key(self.key_file)
-                mode = candidate
+            if rules:
+                key = self._read_signing_key()
         except Exception:
             if always_on:
                 raise ValueError("Always On requires a usable profile and signing key") from None
-            mode = "off"
-        if mode == "off":
+            if required:
+                raise ValueError("A required profile needs a usable signing key") from None
+            rules = ()
+        if not rules:
             if always_on:
                 raise ValueError("Always On requires an enabled profile for this route")
             return canonical(self.stock(body, route)), headers, "off"
         final = self.stock(body, route)
-        final["owner_mode"] = mode
-        # Gain comes ONLY from this route's configuration; any client-supplied value was dropped above.
-        if self.scales.get(route) is not None:
-            final["owner_mode_scale"] = self.scales[route]
+        # Profiles and strengths come ONLY from this route's configuration; any client-supplied value was dropped above.
+        final.update(wire(rules))
         try:
             raw = canonical(final)
             headers["X-Owner-Mode-Auth"] = sign(key, raw)
         except Exception:
             if always_on:
                 raise ValueError("Always On request could not be signed") from None
+            if required:
+                raise ValueError("A required profile could not be signed") from None
             return canonical(self.stock(body, route)), {"Content-Type": "application/json"}, "off"
-        return raw, headers, mode
+        return raw, headers, label(rules)

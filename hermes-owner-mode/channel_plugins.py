@@ -174,10 +174,6 @@ def available_channel_adapters(store_path):
     return result
 
 
-def selected_channel_adapter(store_path, name):
-    return next((row["adapter"] for row in _read(store_path) if row["name"] == name), None)
-
-
 def enable_channel_adapter(store_path, name):
     """Execute an explicitly chosen installed adapter and pin its identity."""
     adapter_id(name)

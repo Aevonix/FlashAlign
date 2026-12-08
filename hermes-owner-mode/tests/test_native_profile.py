@@ -141,12 +141,16 @@ class NativeProfiles(unittest.TestCase):
 
     def test_inspector_and_stage_keep_native_names_and_source_terms(self):
         path = self.root/'profile';native_fixture(path)
+        expected_digest = validate_profile(path)['profile_digest']
         with mock.patch('socket.socket', side_effect=AssertionError('offline')):
             report = inspect_profile(path)
         self.assertEqual(report['basis_count'], 0)
         self.assertEqual(report['maximum_rank'], 0)
+        self.assertEqual(report['profile_digest'], expected_digest)
+        self.assertNotEqual(report['profile_digest'], profile_fingerprint(validate_profile(path)))
         text = render(report, details=True)
         self.assertIn('Native tensors: 2', text)
+        self.assertIn('Profile digest: ' + expected_digest, text)
         self.assertIn('SHA-256 native.safetensors:', text)
         self.assertNotIn('rank None', text)
         self.assertEqual(report['assessment']['model_quality'], 'not_assessed')

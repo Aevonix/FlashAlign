@@ -527,6 +527,8 @@ def _validate_dense_profile(context):
             'manifest': str(manifest.resolve()),
             'path': str(root), 'hashes': hashes, 'artifact_valid': True,
             'status': profile.get('status', 'behavior not certified'), 'source': 'local'}
+    if transform == 'input_low_rank_delta_v1':
+        result['profile_digest'] = hashlib.sha256(manifest_bytes + tensor_bytes).hexdigest()
     if include_audit:
         inventory = []
         for row in sites:

@@ -3,6 +3,7 @@
 # Commercial licensing: see COMMERCIAL.md in the FlashAlign repository.
 """Verify pinned stock files, keeping resumable receipts outside model weights."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -67,6 +68,13 @@ def save_receipt(path,value):
     temporary.replace(path)
 
 
+def _hash_shard(name,path,before,expected_sha):
+    actual=file_hash(path,before)
+    if actual!=expected_sha or fingerprint(path)!=before:
+        raise ValueError('Checkpoint shard failed pinned SHA-256: '+name)
+    return name,before,actual
+
+
 def verify(directory,receipt_path,pins,*,fill=False,force=False,progress=None):
     root=Path(directory);receipt=Path(receipt_path).expanduser().absolute()
     if fill:receipt.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -81,19 +89,34 @@ def verify(directory,receipt_path,pins,*,fill=False,force=False,progress=None):
         path=root/name;before=fingerprint(path)
         if file_hash(path,before)!=expected or fingerprint(path)!=before:
             raise ValueError('Checkpoint metadata differs from pinned model: '+name)
-    for index,(name,expected) in enumerate(pins['shards'].items()):
+    pending=[]
+    checked=0
+    total=len(pins['shards'])
+    for name,expected in pins['shards'].items():
         path=root/name;before=fingerprint(path)
         if before['st_size']!=expected['bytes']:raise ValueError('Checkpoint shard size differs: '+name)
         cached=rows.get(name,{})
         if force or cached.get('fingerprint')!=before or cached.get('sha256')!=expected['sha256']:
             if not fill:raise ValueError('Missing or stale full-hash receipt for shard: '+name)
-            actual=file_hash(path,before)
-            if actual!=expected['sha256'] or fingerprint(path)!=before:
-                raise ValueError('Checkpoint shard failed pinned SHA-256: '+name)
-            state['files'][name]={'fingerprint':before,'sha256':actual}
-            rehashed+=1
-            save_receipt(receipt,state)
-        if progress is not None:progress(index+1,len(pins['shards']),rehashed)
+            pending.append((name,path,before,expected['sha256']))
+        else:
+            checked+=1
+            if progress is not None:progress(checked,total,rehashed)
+    if pending:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures=[pool.submit(_hash_shard,name,path,before,expected_sha)
+                     for name,path,before,expected_sha in pending]
+            try:
+                for future in as_completed(futures):
+                    name,before,actual=future.result()
+                    state['files'][name]={'fingerprint':before,'sha256':actual}
+                    rehashed+=1
+                    checked+=1
+                    save_receipt(receipt,state)
+                    if progress is not None:progress(checked,total,rehashed)
+            except BaseException:
+                for future in futures:future.cancel()
+                raise
     if set(state['files'])!=set(pins['shards']):raise ValueError('Unexpected checkpoint receipt entries')
     state['complete']=True
     if fill:save_receipt(receipt,state)

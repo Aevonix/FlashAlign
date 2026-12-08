@@ -149,6 +149,33 @@ class ReplayTests(unittest.TestCase):
             deployment_replay_store(self.key,unsafe/'db')
         self.assertEqual(unsafe.stat().st_mode & 0o777,0o755)
 
+    def test_interleaved_peer_commit_cannot_exceed_capacity(self):
+        first=self.store(capacity=2)
+        second=self.store(capacity=2)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        first._connection=first._connect()
+        real_conn=first._connection
+        interleaved=[]
+        class InterleavingConn:
+            def __getattr__(self,name):
+                return getattr(real_conn,name)
+            def commit(self):
+                real_conn.commit()
+                if not interleaved:
+                    interleaved.append(second.consume('peer-race-nonce-2',110.0,now=100.0))
+        first._connection=InterleavingConn()
+        self.assertTrue(first.consume('peer-race-nonce-1',110.0,now=100.0))
+        self.assertEqual(interleaved,[True])
+        self.assertFalse(first.consume('peer-race-nonce-3',110.0,now=100.0))
+
+    def test_durable_synchronous_full_with_wal(self):
+        store=self.store()
+        self.addCleanup(store.close)
+        self.assertTrue(store.consume('durable-replay-nonce-1',110.0,now=100.0))
+        self.assertEqual(store._connection.execute('PRAGMA journal_mode').fetchone()[0].lower(),'wal')
+        self.assertEqual(store._connection.execute('PRAGMA synchronous').fetchone()[0],2)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

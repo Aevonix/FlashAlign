@@ -16,7 +16,7 @@ from unittest import mock
 
 from test_setup import wizard, write_tensors
 from owner_mode.profile_inspector import inspect_profile, main, render
-from owner_mode.profiles import DEEPSEEK_MODEL, validate_profile
+from owner_mode.profiles import DEEPSEEK_MODEL, profile_fingerprint, validate_profile
 
 
 def fixture(root, *, transform='projection', checksums=True):
@@ -85,6 +85,21 @@ class ProfileInspector(unittest.TestCase):
                 self.assertEqual(result['maximum_rank'], 2)
         matrix = inspect_profile(self.root/'input_low_rank_delta_v1')
         self.assertEqual(matrix['sites'][0]['input_size'], 3)
+
+    def test_profile_digest_matches_runtime_contract_per_transform(self):
+        standard = fixture(self.root/'standard', transform='projection')
+        standard_report = inspect_profile(standard)
+        self.assertEqual(standard_report['profile_digest'], profile_fingerprint(validate_profile(standard)))
+        self.assertIn('Profile digest: ' + standard_report['profile_digest'], render(standard_report))
+
+        delta = fixture(self.root/'delta', transform='input_low_rank_delta_v1')
+        expected = hashlib.sha256(
+            (delta/'profile.json').read_bytes() + (delta/'profile.safetensors').read_bytes()
+        ).hexdigest()
+        delta_report = inspect_profile(delta)
+        self.assertEqual(delta_report['profile_digest'], expected)
+        self.assertNotEqual(delta_report['profile_digest'], profile_fingerprint(validate_profile(delta)))
+        self.assertIn('Profile digest: ' + expected, render(delta_report))
 
     def test_sign_change_does_not_create_an_anomaly(self):
         profile = fixture(self.root/'profile')
