@@ -49,7 +49,7 @@ def bind_profile(profile_path, manifest):
     if not isinstance(target, dict):
         raise ValueError('Invalid manifest profile provenance')
     derived = {'name': checked['name'], 'artifact_sha256': checked['hashes'][payload],
-               'content_digest': profile_fingerprint(checked)}
+               'content_digest': checked.get('profile_digest') or profile_fingerprint(checked)}
     if checked.get('format') is not None:
         derived['format'] = checked['format']
     elif 'format' in target:

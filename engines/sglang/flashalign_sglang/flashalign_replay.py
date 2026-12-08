@@ -181,7 +181,8 @@ class ReplayStore:
                         self._last_cleanup = current
                         self._count = connection.execute('SELECT count(*) FROM replay_nonces').fetchone()[0]
                     if self._count >= self.capacity:
-                        self._data_version = connection.execute('PRAGMA data_version').fetchone()[0]
+                        self._data_version = version
+                        self._count = None
                         connection.rollback()
                         return False
                 cursor = connection.execute('INSERT OR IGNORE INTO replay_nonces VALUES (?, ?, ?)',
@@ -190,7 +191,7 @@ class ReplayStore:
                 if accepted:
                     self._count += 1
                 connection.commit()
-                self._data_version = connection.execute('PRAGMA data_version').fetchone()[0]
+                self._data_version = version
                 return accepted
             except (OSError, ReplayStoreError):
                 if self._connection is not None:
