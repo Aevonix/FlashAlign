@@ -131,7 +131,7 @@ class ReplayStore:
         try:
             if connection.execute('PRAGMA journal_mode').fetchone()[0].lower() != 'wal':
                 connection.execute('PRAGMA journal_mode=WAL')
-            connection.execute('PRAGMA synchronous=NORMAL')
+            connection.execute('PRAGMA synchronous=FULL')
         except sqlite3.Error:
             connection.close()
             raise

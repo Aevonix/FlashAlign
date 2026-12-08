@@ -169,6 +169,13 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(interleaved,[True])
         self.assertFalse(first.consume('peer-race-nonce-3',110.0,now=100.0))
 
+    def test_durable_synchronous_full_with_wal(self):
+        store=self.store()
+        self.addCleanup(store.close)
+        self.assertTrue(store.consume('durable-replay-nonce-1',110.0,now=100.0))
+        self.assertEqual(store._connection.execute('PRAGMA journal_mode').fetchone()[0].lower(),'wal')
+        self.assertEqual(store._connection.execute('PRAGMA synchronous').fetchone()[0],2)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
