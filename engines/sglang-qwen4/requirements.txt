@@ -1,5 +1,5 @@
 # Runtime versions used for the Linux/CUDA Qwen qualification.
-sglang==0.5.20
+sglang==1.0.0
 torch==2.13.0
 triton==3.7.1
 safetensors==0.8.0
